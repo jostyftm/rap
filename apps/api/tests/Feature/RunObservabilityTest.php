@@ -13,6 +13,8 @@ use App\Models\Workspace;
 use App\Models\WorkspaceSecret;
 use App\Services\RunnerEventIngestor;
 use App\Support\ArtifactUrl;
+use Carbon\CarbonImmutable;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Storage;
@@ -308,4 +310,182 @@ it('sirve artefactos con firma criptográfica válida y rechaza firmas ausentes 
     // Objeto faltante en S3 -> 404
     Storage::disk('s3')->delete($key);
     $this->get($pathWithQuery)->assertNotFound();
+});
+
+it('genera URLs firmadas deterministas por ventana horaria con al menos 2 horas de vigencia', function () {
+    Storage::fake('s3');
+    [, , $project] = createObservabilityFixture();
+
+    $create = $this->postJson("/api/v1/projects/{$project->uuid}/recipes", [
+        'name' => 'Receta URL Estable',
+        'definition' => [
+            'schema' => 'rpa/v1',
+            'entry' => 'nav_1',
+            'nodes' => [
+                'nav_1' => [
+                    'id' => 'nav_1',
+                    'type' => 'navigate',
+                    'description' => 'Navegar',
+                    'params' => ['url' => 'https://example.test'],
+                ],
+            ],
+            'edges' => [],
+        ],
+    ])->assertCreated();
+
+    $runRes = $this->postJson("/api/v1/recipes/{$create->json('data.id')}/runs")->assertCreated();
+    $run = Run::where('uuid', $runRes->json('data.id'))->firstOrFail();
+
+    $key = "runs/{$run->uuid}/screenshots/nav_1.jpg";
+    Storage::disk('s3')->put($key, 'fake-jpeg-binary-content');
+
+    $artifact = Artifact::create([
+        'run_id' => $run->id,
+        'type' => 'screenshot',
+        's3_key' => $key,
+        'mime_type' => 'image/jpeg',
+    ]);
+
+    try {
+        Carbon::setTestNow(CarbonImmutable::parse('2026-12-01 10:05:00', 'UTC'));
+        $url1 = ArtifactUrl::forArtifact($artifact);
+
+        Carbon::setTestNow(CarbonImmutable::parse('2026-12-01 10:45:30', 'UTC'));
+        $url2 = ArtifactUrl::forArtifact($artifact);
+
+        expect($url2)->toBe($url1);
+
+        parse_str((string) parse_url($url2, PHP_URL_QUERY), $query2);
+        expect((int) ($query2['expires'] ?? 0))
+            ->toBeGreaterThanOrEqual(CarbonImmutable::parse('2026-12-01 10:45:30', 'UTC')->getTimestamp() + 7200);
+
+        Carbon::setTestNow(CarbonImmutable::parse('2026-12-01 11:00:00', 'UTC'));
+        $url3 = ArtifactUrl::forArtifact($artifact);
+
+        expect($url3)->not->toBe($url1);
+
+        $pathWithQuery3 = (string) parse_url($url3, PHP_URL_PATH).'?'.parse_url($url3, PHP_URL_QUERY);
+        $this->get($pathWithQuery3)->assertOk();
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+it('devuelve ETag y Cache-Control immutable en artefactos y responde 304 con If-None-Match', function () {
+    Storage::fake('s3');
+    [, , $project] = createObservabilityFixture();
+
+    $create = $this->postJson("/api/v1/projects/{$project->uuid}/recipes", [
+        'name' => 'Receta Cache ETag',
+        'definition' => [
+            'schema' => 'rpa/v1',
+            'entry' => 'nav_1',
+            'nodes' => [
+                'nav_1' => [
+                    'id' => 'nav_1',
+                    'type' => 'navigate',
+                    'description' => 'Navegar',
+                    'params' => ['url' => 'https://example.test'],
+                ],
+            ],
+            'edges' => [],
+        ],
+    ])->assertCreated();
+
+    $runRes = $this->postJson("/api/v1/recipes/{$create->json('data.id')}/runs")->assertCreated();
+    $run = Run::where('uuid', $runRes->json('data.id'))->firstOrFail();
+
+    $key = "runs/{$run->uuid}/screenshots/nav_1.jpg";
+    Storage::disk('s3')->put($key, 'fake-jpeg-binary-content');
+
+    $artifact = Artifact::create([
+        'run_id' => $run->id,
+        'type' => 'screenshot',
+        's3_key' => $key,
+        'mime_type' => 'image/jpeg',
+    ]);
+
+    $signedUrl = ArtifactUrl::forArtifact($artifact);
+    $pathWithQuery = (string) parse_url($signedUrl, PHP_URL_PATH).'?'.parse_url($signedUrl, PHP_URL_QUERY);
+    $expectedEtag = '"'.$artifact->uuid.'"';
+
+    $first = $this->get($pathWithQuery)
+        ->assertOk()
+        ->assertHeader('ETag', $expectedEtag);
+
+    expect((string) $first->headers->get('Cache-Control'))
+        ->toContain('private')
+        ->toContain('max-age=3600')
+        ->toContain('immutable');
+
+    $notModified = $this->withHeaders(['If-None-Match' => $expectedEtag])
+        ->get($pathWithQuery)
+        ->assertStatus(304)
+        ->assertHeader('ETag', $expectedEtag);
+
+    expect((string) $notModified->headers->get('Cache-Control'))
+        ->toContain('immutable');
+});
+
+it('aisla los rate limiters de api y artifacts en buckets independientes', function () {
+    Storage::fake('s3');
+    [, , $project] = createObservabilityFixture();
+
+    config()->set('rpa.rate_limits.api_per_minute', 300);
+    config()->set('rpa.rate_limits.artifacts_per_minute', 600);
+
+    $create = $this->postJson("/api/v1/projects/{$project->uuid}/recipes", [
+        'name' => 'Receta Rate Limit',
+        'definition' => [
+            'schema' => 'rpa/v1',
+            'entry' => 'nav_1',
+            'nodes' => [
+                'nav_1' => [
+                    'id' => 'nav_1',
+                    'type' => 'navigate',
+                    'description' => 'Navegar',
+                    'params' => ['url' => 'https://example.test'],
+                ],
+            ],
+            'edges' => [],
+        ],
+    ])->assertCreated();
+
+    $runRes = $this->postJson("/api/v1/recipes/{$create->json('data.id')}/runs")->assertCreated();
+    $run = Run::where('uuid', $runRes->json('data.id'))->firstOrFail();
+
+    $key = "runs/{$run->uuid}/screenshots/nav_1.jpg";
+    Storage::disk('s3')->put($key, 'fake-jpeg-binary-content');
+
+    $artifact = Artifact::create([
+        'run_id' => $run->id,
+        'type' => 'screenshot',
+        's3_key' => $key,
+        'mime_type' => 'image/jpeg',
+    ]);
+
+    $signedUrl = ArtifactUrl::forArtifact($artifact);
+    $pathWithQuery = (string) parse_url($signedUrl, PHP_URL_PATH).'?'.parse_url($signedUrl, PHP_URL_QUERY);
+
+    // Las peticiones previas del setup consumieron parte del bucket 'api'; medimos desde aquí.
+    $apiBefore = $this->getJson('/api/v1/auth/me')
+        ->assertOk()
+        ->assertHeader('X-RateLimit-Limit', '300');
+    $remainingBefore = (int) $apiBefore->headers->get('X-RateLimit-Remaining');
+
+    $art1 = $this->get($pathWithQuery)
+        ->assertOk()
+        ->assertHeader('X-RateLimit-Limit', '600');
+    expect((int) $art1->headers->get('X-RateLimit-Remaining'))->toBe(599);
+
+    $art2 = $this->get($pathWithQuery)
+        ->assertOk()
+        ->assertHeader('X-RateLimit-Limit', '600');
+    expect((int) $art2->headers->get('X-RateLimit-Remaining'))->toBe(598);
+
+    // El bucket 'api' solo debe decrementar por la llamada a /auth/me, no por las de /artifacts
+    $apiAfter = $this->getJson('/api/v1/auth/me')
+        ->assertOk()
+        ->assertHeader('X-RateLimit-Limit', '300');
+    expect((int) $apiAfter->headers->get('X-RateLimit-Remaining'))->toBe($remainingBefore - 1);
 });

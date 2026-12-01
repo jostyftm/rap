@@ -118,6 +118,7 @@ export function ExecutionConsole() {
   const editorOpenedAtRef = useRef<number>(Date.now());
   const seenExternalRunIdsRef = useRef<Set<string>>(new Set());
   const initializedDiscoveryRef = useRef<boolean>(false);
+  const initialLoadedRecipeRef = useRef<string | null>(null);
 
   // Detectar información del webhook si el flujo inicia con él
   const entryNode = definition?.entry
@@ -128,6 +129,7 @@ export function ExecutionConsole() {
       ? entryNode
       : Object.values(definition?.nodes || {}).find((n) => n.type === "webhook")
   ) as WebhookNode | undefined;
+  const hasWebhookNode = !!webhookNode;
 
   const webhookPath =
     webhookNode?.params?.path ||
@@ -172,6 +174,7 @@ export function ExecutionConsole() {
     editorOpenedAtRef.current = Date.now();
     seenExternalRunIdsRef.current = new Set();
     initializedDiscoveryRef.current = false;
+    initialLoadedRecipeRef.current = null;
     setRunsList([]);
   }, [recipeId]);
 
@@ -388,6 +391,11 @@ export function ExecutionConsole() {
     }
   };
 
+  const loadRecipeRunsRef = useRef(loadRecipeRuns);
+  useEffect(() => {
+    loadRecipeRunsRef.current = loadRecipeRuns;
+  }, [loadRecipeRuns]);
+
   // Auto-abrir cuando empiece una ejecución
   useEffect(() => {
     if (runStatus === "running") {
@@ -402,11 +410,9 @@ export function ExecutionConsole() {
     }
   }, [logs, isOpen, activeTab]);
 
-  // Suscripción en canal de receta (detecta webhooks publicados y runs externos al instante) + descubrimiento de respaldo
+  // Suscripción en canal de receta (detecta webhooks publicados y runs externos al instante)
   useEffect(() => {
     if (!recipeId || recipeId === "new") return;
-
-    void loadRecipeRuns(false);
 
     const echo = getEcho();
     const channel = echo ? echo.channel(`recipe.${recipeId}`) : null;
@@ -462,48 +468,49 @@ export function ExecutionConsole() {
             }
           }
 
-          void loadRecipeRuns(false);
+          void loadRecipeRunsRef.current(false);
         }
       );
     }
-
-    const shouldPollDiscovery =
-      (isOpen && activeTab === "executions") ||
-      (editorMode === "published" && !!webhookNode);
-
-    const discoveryTimer = shouldPollDiscovery
-      ? setInterval(() => {
-          if (typeof document !== "undefined" && document.hidden) return;
-          void loadRecipeRuns(true);
-        }, 6000)
-      : null;
 
     return () => {
       if (echo) {
         echo.leaveChannel(`recipe.${recipeId}`);
       }
-      if (discoveryTimer) {
-        clearInterval(discoveryTimer);
-      }
     };
-  }, [
-    recipeId,
-    isOpen,
-    activeTab,
-    editorMode,
-    webhookNode,
-    attachRun,
-    setRunMeta,
-    hydrateRunFromServer,
-    loadRecipeRuns,
-  ]);
+  }, [recipeId, attachRun, setRunMeta, hydrateRunFromServer]);
 
-  // Refrescar lista al abrir la pestaña Ejecuciones o cambiar filtro
+  // Carga inicial y refresco al abrir la pestaña Ejecuciones o cambiar filtro
   useEffect(() => {
-    if (isOpen && activeTab === "executions") {
+    if (!recipeId || recipeId === "new") return;
+
+    if (initialLoadedRecipeRef.current !== recipeId || !initializedDiscoveryRef.current) {
+      initialLoadedRecipeRef.current = recipeId;
+      void loadRecipeRuns(false);
+    } else if (isOpen && activeTab === "executions") {
       void loadRecipeRuns(false);
     }
-  }, [isOpen, activeTab, runsTriggerFilter, loadRecipeRuns]);
+  }, [recipeId, isOpen, activeTab, runsTriggerFilter, loadRecipeRuns]);
+
+  // Sondeo de respaldo para descubrimiento de ejecuciones externas o pestaña Ejecuciones abierta
+  useEffect(() => {
+    if (!recipeId || recipeId === "new") return;
+
+    const shouldPollDiscovery =
+      (isOpen && activeTab === "executions") ||
+      (editorMode === "published" && hasWebhookNode);
+
+    if (!shouldPollDiscovery) return;
+
+    const discoveryTimer = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void loadRecipeRuns(true);
+    }, 6000);
+
+    return () => {
+      clearInterval(discoveryTimer);
+    };
+  }, [recipeId, isOpen, activeTab, editorMode, hasWebhookNode, loadRecipeRuns]);
 
   // Suscripción a Reverb / WebSockets del run activo + sondeo de respaldo
   useEffect(() => {
@@ -1113,6 +1120,8 @@ export function ExecutionConsole() {
                                 <img
                                   src={previewSrc}
                                   alt={`Miniatura ${run.id}`}
+                                  loading="lazy"
+                                  decoding="async"
                                   className="w-10 h-6 rounded object-cover border border-neutral-700"
                                 />
                               )}
@@ -1319,6 +1328,8 @@ export function ExecutionConsole() {
                         <img
                           src={s.url}
                           alt={`Captura ${s.nodeId}`}
+                          loading="lazy"
+                          decoding="async"
                           className="w-full h-full object-cover group-hover:scale-105 transition-transform"
                         />
                         <div className="absolute inset-x-0 bottom-0 p-1 bg-neutral-950/80 backdrop-blur-sm text-[9px] text-neutral-300 truncate">

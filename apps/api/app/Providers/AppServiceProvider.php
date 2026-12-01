@@ -3,6 +3,9 @@
 namespace App\Providers;
 
 use App\Support\SecretCipher;
+use Illuminate\Cache\RateLimiting\Limit;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
@@ -25,6 +28,16 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
-        //
+        RateLimiter::for('api', function (Request $request): Limit {
+            $limit = max(60, (int) config('rpa.rate_limits.api_per_minute', 300));
+
+            return Limit::perMinute($limit)->by((string) ($request->user()?->getAuthIdentifier() ?: $request->ip()));
+        });
+
+        RateLimiter::for('artifacts', function (Request $request): Limit {
+            $limit = max(60, (int) config('rpa.rate_limits.artifacts_per_minute', 600));
+
+            return Limit::perMinute($limit)->by((string) ($request->user()?->getAuthIdentifier() ?: $request->ip()));
+        });
     }
 }

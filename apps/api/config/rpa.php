@@ -45,4 +45,9 @@ return [
         'url' => env('RUNNER_LIVE_URL', 'http://host.docker.internal:8085'),
         'token' => env('RUNNER_LIVE_TOKEN', 'local-live-token'),
     ],
+
+    'rate_limits' => [
+        'api_per_minute' => (int) env('RPA_API_RATE_LIMIT', 300),
+        'artifacts_per_minute' => (int) env('RPA_ARTIFACTS_RATE_LIMIT', 600),
+    ],
 ];

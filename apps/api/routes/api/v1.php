@@ -45,10 +45,10 @@ Route::match(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], 'webhooks/{path}', [Webh
 // Descarga/visualización de artefactos con firma criptográfica temporal (permite <img src>)
 Route::get('artifacts/{artifact}', [ArtifactController::class, 'show'])
     ->name('api.v1.artifacts.show')
-    ->middleware(['signed:relative', 'throttle:120,1']);
+    ->middleware(['signed:relative', 'throttle:artifacts']);
 
 // Rutas protegidas por Sanctum SPA
-Route::middleware(['auth:sanctum', 'throttle:120,1'])->group(function (): void {
+Route::middleware(['auth:sanctum', 'throttle:api'])->group(function (): void {
     // Sesión
     Route::post('auth/logout', [AuthController::class, 'logout']);
     Route::get('auth/me', [AuthController::class, 'me']);

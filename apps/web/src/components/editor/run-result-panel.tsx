@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect, useRef } from "react";
 import {
   CheckCircle2,
   AlertCircle,
@@ -13,6 +13,7 @@ import {
   Copy,
   Check,
   Terminal,
+  RefreshCw,
 } from "lucide-react";
 import type { RecipeDsl } from "@rpa/dsl";
 import type {
@@ -86,6 +87,9 @@ export function RunResultPanel({
   const [expandedOutputs, setExpandedOutputs] = useState<Record<string, boolean>>({});
   const [showParameters, setShowParameters] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [imgRetryCount, setImgRetryCount] = useState(0);
+  const [imgLoadFailed, setImgLoadFailed] = useState(false);
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const finalUrl =
     typeof runResult?.final_url === "string" && runResult.final_url
@@ -116,6 +120,46 @@ export function RunResultPanel({
 
     return screenshots.length > 0 ? screenshots[screenshots.length - 1] : null;
   }, [selectedStepNodeId, screenshots, runSteps]);
+
+  useEffect(() => {
+    setImgRetryCount(0);
+    setImgLoadFailed(false);
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+
+    return () => {
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    };
+  }, [activeScreenshot?.url]);
+
+  const handleImageError = () => {
+    if (imgRetryCount < 2) {
+      const delayMs = 1500 * (imgRetryCount + 1);
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current);
+      }
+      retryTimerRef.current = setTimeout(() => {
+        setImgRetryCount((prev) => prev + 1);
+      }, delayMs);
+      return;
+    }
+    setImgLoadFailed(true);
+  };
+
+  const handleManualImageRetry = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    setImgLoadFailed(false);
+    setImgRetryCount((prev) => prev + 1);
+  };
 
   const handleCopyJson = async (key: string, value: unknown) => {
     if (await copyToClipboard(formatPreviewJson(value))) {
@@ -397,15 +441,34 @@ export function RunResultPanel({
             {activeScreenshot ? (
               <div className="p-2.5 space-y-2">
                 <div
-                  onClick={() => onZoomImage(activeScreenshot.url)}
-                  className="relative rounded-md overflow-hidden border border-neutral-800 bg-black cursor-pointer group"
+                  onClick={() => !imgLoadFailed && onZoomImage(activeScreenshot.url)}
+                  className={`relative rounded-md overflow-hidden border border-neutral-800 bg-black group ${
+                    imgLoadFailed ? "" : "cursor-pointer"
+                  }`}
                 >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={activeScreenshot.url}
-                    alt={`Vista previa paso ${activeScreenshot.nodeId}`}
-                    className="w-full h-44 object-contain group-hover:opacity-95 transition-opacity"
-                  />
+                  {imgLoadFailed ? (
+                    <div className="w-full h-44 flex flex-col items-center justify-center gap-2 px-4 text-center text-[11px] text-zinc-400">
+                      <AlertCircle className="w-5 h-5 text-amber-400" />
+                      <span>No se pudo cargar la captura.</span>
+                      <button
+                        type="button"
+                        onClick={handleManualImageRetry}
+                        className="flex items-center space-x-1 px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[10.5px] transition-colors"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Reintentar</span>
+                      </button>
+                    </div>
+                  ) : (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img
+                      key={`${activeScreenshot.url}#${imgRetryCount}`}
+                      src={activeScreenshot.url}
+                      alt={`Vista previa paso ${activeScreenshot.nodeId}`}
+                      onError={handleImageError}
+                      className="w-full h-44 object-contain group-hover:opacity-95 transition-opacity"
+                    />
+                  )}
                   <div className="px-2 py-1 bg-neutral-950/90 border-t border-neutral-800 text-[10px] text-zinc-400 flex items-center justify-between">
                     <span>Paso: {activeScreenshot.nodeId}</span>
                     {activeScreenshot.timestamp && (
@@ -434,6 +497,8 @@ export function RunResultPanel({
                           <img
                             src={shot.url}
                             alt={shot.nodeId}
+                            loading="lazy"
+                            decoding="async"
                             className="w-full h-full object-cover"
                           />
                         </button>

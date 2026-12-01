@@ -4,10 +4,13 @@ import { render, screen, act, fireEvent, waitFor } from "@testing-library/react"
 
 type ListenerMap = Record<string, Array<(payload: any) => void>>;
 const channelListeners = new Map<string, ListenerMap>();
+const channelSpy = vi.fn();
+const leaveChannelSpy = vi.fn();
 
 vi.mock("../../../lib/echo", () => ({
   getEcho: () => ({
     channel: (name: string) => {
+      channelSpy(name);
       if (!channelListeners.has(name)) {
         channelListeners.set(name, {});
       }
@@ -20,6 +23,7 @@ vi.mock("../../../lib/echo", () => ({
       };
     },
     leaveChannel: (name: string) => {
+      leaveChannelSpy(name);
       channelListeners.delete(name);
     },
   }),
@@ -53,6 +57,8 @@ function emitEchoEvent(channel: string, event: string, payload: any) {
 describe("ExecutionConsole observability for webhook & published runs", () => {
   beforeEach(() => {
     channelListeners.clear();
+    channelSpy.mockClear();
+    leaveChannelSpy.mockClear();
     mockFetchRecipeRuns.mockReset();
     mockFetchRunDetail.mockReset();
     mockFetchRunLogs.mockReset();
@@ -232,6 +238,44 @@ describe("ExecutionConsole observability for webhook & published runs", () => {
       expect(mockFetchRunDetail).toHaveBeenCalledWith("run-hist-99");
       expect(screen.getByText("Error de ejecución")).toBeInTheDocument();
       expect(screen.getByAltText("Vista previa paso nav_1")).toBeInTheDocument();
+    });
+  });
+
+  it("no duplica fetches ni re-suscribe Echo al editar nodos o abrir la pestaña Ejecuciones", async () => {
+    render(<ExecutionConsole />);
+
+    await waitFor(() => {
+      expect(mockFetchRecipeRuns).toHaveBeenCalledTimes(1);
+    });
+
+    const recipeChannelCalls = channelSpy.mock.calls.filter(
+      ([name]) => name === "recipe.recipe-uuid-1"
+    ).length;
+    expect(recipeChannelCalls).toBe(1);
+
+    // Editar un nodo de la definición no debe re-suscribir ni disparar fetches extra
+    await act(async () => {
+      useRecipeStore.getState().updateNode("nav_1", {
+        description: "Abrir portal editado",
+      });
+    });
+
+    expect(mockFetchRecipeRuns).toHaveBeenCalledTimes(1);
+    expect(
+      leaveChannelSpy.mock.calls.filter(([name]) => name === "recipe.recipe-uuid-1")
+    ).toHaveLength(0);
+    expect(
+      channelSpy.mock.calls.filter(([name]) => name === "recipe.recipe-uuid-1")
+    ).toHaveLength(1);
+
+    // Cambiar a la pestaña Ejecuciones debe disparar exactamente una recarga (no doble)
+    await act(async () => {
+      useRecipeStore.getState().setConsoleOpen(true);
+      useRecipeStore.getState().setConsoleTab("executions");
+    });
+
+    await waitFor(() => {
+      expect(mockFetchRecipeRuns).toHaveBeenCalledTimes(2);
     });
   });
 });
